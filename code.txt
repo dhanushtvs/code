@@ -1,0 +1,909 @@
+"""
+MOTORCYCLE TRACTION CONTROL SYSTEM - FIXED VERSION
+Complete ML model for slip detection, ABS status, and riding mode prediction
+Dataset: Qad_1_0002404_20260416_122700.csv (600MB+)
+"""
+
+import pandas as pd
+import numpy as np
+from sklearn.preprocessing import StandardScaler, RobustScaler
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import classification_report, roc_auc_score, confusion_matrix
+import xgboost as xgb
+import joblib
+import warnings
+from datetime import datetime
+import sys
+
+warnings.filterwarnings('ignore')
+
+print(f"Python Version: {sys.version}")
+print(f"Pandas Version: {pd.__version__}")
+print(f"NumPy Version: {np.__version__}")
+print(f"XGBoost Version: {xgb.__version__}")
+
+# ============================================================================
+# PART 1: FIXED DATA PROCESSING
+# ============================================================================
+
+class MotorcycleDataProcessor:
+    """Efficiently process 600MB+ motorcycle telemetry CSV"""
+    
+    def __init__(self, csv_path, chunksize=50000):
+        self.csv_path = csv_path
+        self.chunksize = chunksize
+        self.df = None
+        
+    def load_data_chunks(self):
+        """Load CSV in chunks to handle memory efficiently"""
+        print("\n" + "="*80)
+        print("LOADING MOTORCYCLE TELEMETRY DATA")
+        print("="*80)
+        
+        chunks = []
+        chunk_count = 0
+        
+        try:
+            print(f"Reading from: {self.csv_path}\n")
+            
+            for chunk in pd.read_csv(self.csv_path, chunksize=self.chunksize, 
+                                     low_memory=False, on_bad_lines='skip'):
+                if len(chunk) == 0:
+                    continue
+                    
+                chunks.append(chunk)
+                chunk_count += 1
+                
+                rows_loaded = len(chunk) * chunk_count
+                print(f"✓ Chunk {chunk_count}: {len(chunk):,} rows | Total: {rows_loaded:,} rows")
+                
+                # Limit chunks to prevent memory issues
+                if chunk_count >= 15:
+                    print(f"\n⚠️  Limited to {chunk_count} chunks for memory efficiency")
+                    break
+            
+            if not chunks:
+                print("❌ ERROR: No data loaded from CSV")
+                return None
+            
+            self.df = pd.concat(chunks, ignore_index=True)
+            print(f"\n✅ Total data loaded: {len(self.df):,} rows × {len(self.df.columns)} columns")
+            print(f"Dataset size: {self.df.memory_usage().sum() / 1024**2:.2f} MB")
+            
+            return self.df
+            
+        except Exception as e:
+            print(f"❌ Error loading data: {e}")
+            import traceback
+            traceback.print_exc()
+            return None
+    
+    def preprocess(self, df):
+        """Clean and prepare motorcycle data"""
+        
+        print("\n" + "="*80)
+        print("DATA PREPROCESSING")
+        print("="*80)
+        
+        if df is None or len(df) == 0:
+            print("❌ ERROR: DataFrame is empty or None")
+            return None
+        
+        initial_rows = len(df)
+        print(f"Initial rows: {initial_rows:,}")
+        
+        # Remove complete duplicates
+        df = df.drop_duplicates()
+        print(f"✓ Removed duplicates: {initial_rows - len(df):,} rows")
+        
+        # Print available columns
+        print(f"\n📋 Available columns ({len(df.columns)}):")
+        for i, col in enumerate(df.columns, 1):
+            if i <= 20:  # Print first 20
+                print(f"   {i:3d}. {col}")
+        if len(df.columns) > 20:
+            print(f"   ... and {len(df.columns) - 20} more columns")
+        
+        # Select relevant columns
+        self.relevant_columns = [
+            'TIME_STAMP', 'DATETIME',
+            'Front_wheel_speed', 'Rear_wheel_speed',
+            'Veh_speed_0x500', 'Veh_speed_0x501',
+            'Engine_RPM', 'Eng_temp', 'Engine_status',
+            'Actual_engine_torque', 'Driv_req_torq', 'Target_TQ_req',
+            'Brake_Switch_signal',
+            'Lean_ang_sensor_value', 'ROLL', 'PITCH', 'YAW_RATE', 
+            'ROLL_RATE', 'PITCH_RATE',
+            'ACCEL_X', 'ACCEL_Y', 'ACCEL_Z',
+            'Wheel_slip', 'Wheel_acceleration',
+            'TC_intervention_setting_FDBK', 'TC_Mode_condition_status',
+            'TC_status', 'ABS_actuation', 'ABS_RM_Desp',
+            'ABS_blink_pattern_code', 'ABS_MIL_ON_CAN'
+        ]
+        
+        # Filter to available columns
+        available_cols = [col for col in self.relevant_columns if col in df.columns]
+        
+        if not available_cols:
+            print("❌ ERROR: No relevant columns found in dataset")
+            print(f"Looking for: {self.relevant_columns[:5]}...")
+            return None
+        
+        df = df[available_cols].copy()
+        print(f"\n✓ Selected {len(available_cols)} relevant columns")
+        
+        # Handle missing values using fixed methods
+        print(f"\nHandling missing values...")
+        missing_before = df.isna().sum().sum()
+        print(f"Missing values before: {missing_before:,}")
+        
+        # Use ffill() and bfill() without deprecated method parameter
+        df = df.ffill(limit=10)  # Forward fill
+        df = df.bfill(limit=10)  # Backward fill
+        
+        # Drop rows with critical missing values
+        critical_cols = [col for col in ['Front_wheel_speed', 'Rear_wheel_speed', 
+                                          'Veh_speed_0x500', 'Engine_RPM', 'Wheel_slip'] 
+                        if col in df.columns]
+        
+        if critical_cols:
+            df = df.dropna(subset=critical_cols)
+        
+        missing_after = df.isna().sum().sum()
+        print(f"Missing values after: {missing_after:,}")
+        print(f"✓ Final dataset: {len(df):,} rows")
+        
+        if len(df) < 100:
+            print(f"⚠️  WARNING: Very small dataset ({len(df)} rows). Training may not be effective.")
+        
+        self.df = df
+        return df
+
+# ============================================================================
+# PART 2: FEATURE ENGINEERING (FIXED)
+# ============================================================================
+
+class MotorcycleFeatureEngineering:
+    """Engineer slip-detection features from motorcycle telemetry"""
+    
+    @staticmethod
+    def create_features(df):
+        """Create intelligent features for slip detection"""
+        
+        print("\n" + "="*80)
+        print("FEATURE ENGINEERING")
+        print("="*80)
+        
+        if df is None or len(df) == 0:
+            print("❌ ERROR: Empty DataFrame")
+            return None
+        
+        df = df.copy()  # Avoid SettingWithCopyWarning
+        initial_cols = len(df.columns)
+        
+        # === WHEEL SLIP CALCULATION ===
+        if 'Front_wheel_speed' in df.columns and 'Rear_wheel_speed' in df.columns:
+            df['wheel_speed_diff'] = abs(df['Front_wheel_speed'] - df['Rear_wheel_speed'])
+            with np.errstate(divide='ignore', invalid='ignore'):
+                df['wheel_speed_ratio'] = df['Front_wheel_speed'] / (df['Rear_wheel_speed'] + 1e-5)
+                df['wheel_speed_ratio'] = df['wheel_speed_ratio'].replace([np.inf, -np.inf], 0).fillna(0)
+        
+        # === VELOCITY-BASED SLIP RATIO ===
+        vehicle_speed_col = None
+        for col in ['Veh_speed_0x500', 'Veh_speed_0x501']:
+            if col in df.columns:
+                vehicle_speed_col = col
+                df['vehicle_speed'] = df[col].copy()
+                break
+        
+        if vehicle_speed_col and 'Front_wheel_speed' in df.columns:
+            with np.errstate(divide='ignore', invalid='ignore'):
+                df['front_slip_ratio'] = (df['Front_wheel_speed'] - df['vehicle_speed']) / \
+                                         (df['vehicle_speed'] + 1e-5)
+                df['front_slip_ratio'] = df['front_slip_ratio'].replace([np.inf, -np.inf], 0).fillna(0)
+        
+        if vehicle_speed_col and 'Rear_wheel_speed' in df.columns:
+            with np.errstate(divide='ignore', invalid='ignore'):
+                df['rear_slip_ratio'] = (df['Rear_wheel_speed'] - df['vehicle_speed']) / \
+                                        (df['vehicle_speed'] + 1e-5)
+                df['rear_slip_ratio'] = df['rear_slip_ratio'].replace([np.inf, -np.inf], 0).fillna(0)
+        
+        # === WHEEL ACCELERATION ===
+        if 'Wheel_acceleration' in df.columns:
+            df['wheel_accel_magnitude'] = df['Wheel_acceleration'].abs()
+            df['wheel_accel_rate'] = df['Wheel_acceleration'].diff().fillna(0).abs()
+        
+        # === THROTTLE DYNAMICS ===
+        if 'Driv_req_torq' in df.columns:
+            df['throttle_intensity'] = (df['Driv_req_torq'] / 100.0).clip(0, 1)
+            df['throttle_change_rate'] = df['Driv_req_torq'].diff().fillna(0).abs()
+        
+        if 'Actual_engine_torque' in df.columns:
+            df['engine_torque_normalized'] = (df['Actual_engine_torque'] / 200.0).clip(0, 1)
+        
+        # === ENGINE RPM ===
+        if 'Engine_RPM' in df.columns:
+            df['rpm_normalized'] = (df['Engine_RPM'] / 15000.0).clip(0, 1)
+            df['rpm_high'] = (df['Engine_RPM'] > 10000).astype(int)
+        
+        # === LEAN ANGLE DYNAMICS ===
+        if 'Lean_ang_sensor_value' in df.columns:
+            df['lean_angle'] = df['Lean_ang_sensor_value'].clip(0, 90)
+            df['lean_angle_sq'] = df['lean_angle'] ** 2
+            df['lean_angle_radical'] = np.sqrt(df['lean_angle'].clip(0, np.inf))
+            
+            # Grip reduces with lean angle
+            df['grip_available'] = np.cos(np.radians(df['lean_angle']))
+            df['grip_available'] = df['grip_available'].clip(0, 1)
+            
+            # Lean rate
+            df['lean_rate'] = df['lean_angle'].diff().fillna(0).abs()
+            
+            # Extreme lean
+            df['extreme_lean'] = (df['lean_angle'] > 50).astype(int)
+        
+        # === ANGULAR DYNAMICS ===
+        angular_cols = ['YAW_RATE', 'ROLL_RATE', 'PITCH_RATE']
+        for col in angular_cols:
+            if col in df.columns:
+                df[f'{col}_abs'] = df[col].abs()
+        
+        # Combined angular velocity
+        angular_cols_abs = [f'{col}_abs' for col in angular_cols if f'{col}_abs' in df.columns]
+        if angular_cols_abs:
+            df['total_angular_velocity'] = df[angular_cols_abs].sum(axis=1)
+        
+        # === LINEAR ACCELERATION ===
+        accel_cols = ['ACCEL_X', 'ACCEL_Y', 'ACCEL_Z']
+        available_accel = [col for col in accel_cols if col in df.columns]
+        
+        if available_accel:
+            df['total_acceleration'] = np.sqrt((df[available_accel] ** 2).sum(axis=1))
+            
+            if 'ACCEL_X' in df.columns:
+                df['longitudinal_accel_abs'] = df['ACCEL_X'].abs()
+            if 'ACCEL_Y' in df.columns:
+                df['lateral_accel_abs'] = df['ACCEL_Y'].abs()
+        
+        # === COMBINED STRESS INDEX ===
+        stress_components = []
+        if 'throttle_intensity' in df.columns:
+            stress_components.append(df['throttle_intensity'].abs() * 0.3)
+        if 'lean_angle' in df.columns:
+            stress_components.append((df['lean_angle'] / 70.0).clip(0, 1) * 0.4)
+        if 'total_acceleration' in df.columns:
+            stress_components.append((df['total_acceleration'] / 20.0).clip(0, 1) * 0.3)
+        
+        if stress_components:
+            df['tire_stress_index'] = pd.concat(stress_components, axis=1).sum(axis=1)
+        
+        # === BRAKE + LEAN ===
+        if 'Brake_Switch_signal' in df.columns and 'lean_angle' in df.columns:
+            df['brake_lean_combo'] = (df['Brake_Switch_signal'] * 
+                                     (df['lean_angle'] / 70.0)).clip(0, 1)
+        
+        # === TC/ABS SETTINGS ===
+        if 'TC_intervention_setting_FDBK' in df.columns:
+            df['tc_setting'] = (df['TC_intervention_setting_FDBK'] / 100.0).clip(0, 1)
+        
+        # === SLIP MOVING AVERAGES ===
+        if 'Wheel_slip' in df.columns:
+            df['slip_moving_avg_5'] = df['Wheel_slip'].rolling(window=5, min_periods=1).mean().fillna(0)
+            df['slip_moving_avg_20'] = df['Wheel_slip'].rolling(window=20, min_periods=1).mean().fillna(0)
+            df['slip_volatility'] = df['Wheel_slip'].rolling(window=20, min_periods=1).std().fillna(0)
+        
+        # === TARGET VARIABLES ===
+        # Slip occurrence
+        if 'Wheel_slip' in df.columns:
+            df['is_slip_occurring'] = (df['Wheel_slip'] > 0.05).astype(int)
+        else:
+            if 'wheel_speed_diff' in df.columns:
+                df['is_slip_occurring'] = (df['wheel_speed_diff'] > 5).astype(int)
+            else:
+                df['is_slip_occurring'] = 0
+        
+        # ABS status
+        if 'ABS_actuation' in df.columns:
+            df['abs_is_active'] = (df['ABS_actuation'] > 0).astype(int)
+        elif 'ABS_blink_pattern_code' in df.columns:
+            df['abs_is_active'] = (df['ABS_blink_pattern_code'] > 0).astype(int)
+        else:
+            df['abs_is_active'] = 0
+        
+        # Fill any remaining NaN with 0
+        df = df.fillna(0)
+        
+        new_features = len(df.columns) - initial_cols
+        print(f"\n✓ Created {new_features} new features")
+        print(f"✓ Total features now: {len(df.columns)}")
+        
+        return df
+    
+    @staticmethod
+    def get_feature_list():
+        """Return list of engineered features for ML model"""
+        features = [
+            'wheel_speed_diff', 'wheel_speed_ratio', 'front_slip_ratio', 'rear_slip_ratio',
+            'wheel_accel_magnitude', 'wheel_accel_rate',
+            'throttle_intensity', 'throttle_change_rate', 'engine_torque_normalized',
+            'rpm_normalized', 'rpm_high',
+            'lean_angle', 'lean_angle_sq', 'lean_angle_radical', 'grip_available', 
+            'lean_rate', 'extreme_lean',
+            'YAW_RATE_abs', 'ROLL_RATE_abs', 'PITCH_RATE_abs', 'total_angular_velocity',
+            'longitudinal_accel_abs', 'lateral_accel_abs', 'total_acceleration',
+            'tire_stress_index', 'brake_lean_combo', 'tc_setting',
+            'slip_moving_avg_5', 'slip_moving_avg_20', 'slip_volatility'
+        ]
+        return features
+
+# ============================================================================
+# PART 3: MODEL TRAINING (FIXED)
+# ============================================================================
+
+class MotorcycleTractionControlModel:
+    """Specialized ML model for motorcycle slip prediction"""
+    
+    def __init__(self):
+        self.slip_model = None
+        self.abs_model = None
+        self.scaler = RobustScaler()
+        self.feature_names = None
+        self.feature_importance_slip = None
+        
+    def train(self, X, y_slip, y_abs):
+        """Train dual models for slip and ABS prediction"""
+        
+        print("\n" + "="*80)
+        print("MACHINE LEARNING MODEL TRAINING")
+        print("="*80)
+        
+        if X is None or len(X) == 0:
+            print("❌ ERROR: Training data is empty")
+            return None
+        
+        print(f"\n📊 Training Data Summary:")
+        print(f"   Total samples: {len(X):,}")
+        print(f"   Features: {len(X.columns)}")
+        print(f"   Slip events: {y_slip.sum():,} ({y_slip.mean()*100:.2f}%)")
+        print(f"   ABS active: {y_abs.sum():,} ({y_abs.mean()*100:.2f}%)")
+        
+        # Remove NaN values
+        valid_idx = ~(X.isna().any(axis=1) | y_slip.isna() | y_abs.isna())
+        X = X[valid_idx].reset_index(drop=True)
+        y_slip = y_slip[valid_idx].reset_index(drop=True)
+        y_abs = y_abs[valid_idx].reset_index(drop=True)
+        
+        if len(X) < 100:
+            print(f"\n⚠️  WARNING: Only {len(X)} valid samples. Need at least 100 for reliable training.")
+            return None
+        
+        print(f"✓ Valid samples: {len(X):,}")
+        
+        # Scale features
+        try:
+            X_scaled = self.scaler.fit_transform(X)
+        except Exception as e:
+            print(f"❌ Error scaling features: {e}")
+            return None
+        
+        self.feature_names = X.columns.tolist()
+        
+        # Split data
+        X_train, X_test, y_slip_train, y_slip_test, y_abs_train, y_abs_test = train_test_split(
+            X_scaled, y_slip, y_abs, test_size=0.2, random_state=42, stratify=y_slip
+        )
+        
+        print(f"✓ Train set: {len(X_train):,} | Test set: {len(X_test):,}")
+        
+        # ========== SLIP DETECTION MODEL ==========
+        print("\n" + "-"*80)
+        print("TRAINING SLIP DETECTION MODEL")
+        print("-"*80)
+        
+        slip_weight = (y_slip_train == 0).sum() / max((y_slip_train == 1).sum(), 1)
+        
+        self.slip_model = xgb.XGBClassifier(
+            n_estimators=200,
+            max_depth=8,
+            learning_rate=0.05,
+            subsample=0.85,
+            colsample_bytree=0.8,
+            min_child_weight=2,
+            gamma=1.0,
+            objective='binary:logistic',
+            random_state=42,
+            tree_method='hist',
+            scale_pos_weight=slip_weight,
+            verbosity=0
+        )
+        
+        print("Training... this may take 2-3 minutes")
+        self.slip_model.fit(
+            X_train, y_slip_train,
+            eval_set=[(X_test, y_slip_test)],
+            early_stopping_rounds=30,
+            verbose=30
+        )
+        
+        # Evaluate
+        slip_pred = self.slip_model.predict(X_test)
+        slip_proba = self.slip_model.predict_proba(X_test)[:, 1]
+        
+        try:
+            slip_auc = roc_auc_score(y_slip_test, slip_proba)
+            print(f"\n✅ SLIP MODEL AUC: {slip_auc:.4f}")
+        except:
+            print("\n✅ SLIP MODEL trained successfully")
+        
+        print(classification_report(y_slip_test, slip_pred, 
+                                    target_names=['No Slip', 'Slip Detected']))
+        
+        self.feature_importance_slip = self.slip_model.feature_importances_
+        
+        # ========== ABS DETECTION MODEL ==========
+        print("\n" + "-"*80)
+        print("TRAINING ABS DETECTION MODEL")
+        print("-"*80)
+        
+        abs_weight = (y_abs_train == 0).sum() / max((y_abs_train == 1).sum(), 1)
+        
+        self.abs_model = xgb.XGBClassifier(
+            n_estimators=200,
+            max_depth=8,
+            learning_rate=0.05,
+            subsample=0.85,
+            colsample_bytree=0.8,
+            min_child_weight=2,
+            gamma=1.0,
+            objective='binary:logistic',
+            random_state=42,
+            tree_method='hist',
+            scale_pos_weight=abs_weight,
+            verbosity=0
+        )
+        
+        print("Training... this may take 2-3 minutes")
+        self.abs_model.fit(
+            X_train, y_abs_train,
+            eval_set=[(X_test, y_abs_test)],
+            early_stopping_rounds=30,
+            verbose=30
+        )
+        
+        # Evaluate
+        abs_pred = self.abs_model.predict(X_test)
+        abs_proba = self.abs_model.predict_proba(X_test)[:, 1]
+        
+        try:
+            abs_auc = roc_auc_score(y_abs_test, abs_proba)
+            print(f"\n✅ ABS MODEL AUC: {abs_auc:.4f}")
+        except:
+            print("\n✅ ABS MODEL trained successfully")
+        
+        print(classification_report(y_abs_test, abs_pred, 
+                                    target_names=['ABS Off', 'ABS Active']))
+        
+        # Print top features
+        self._print_top_features()
+        
+        return self
+    
+    def _print_top_features(self):
+        """Display important features"""
+        
+        if self.feature_importance_slip is None:
+            return
+        
+        print("\n" + "="*80)
+        print("TOP 10 FEATURES FOR SLIP DETECTION")
+        print("="*80)
+        
+        importance = self.feature_importance_slip
+        indices = np.argsort(importance)[::-1][:10]
+        
+        for rank, idx in enumerate(indices, 1):
+            if idx < len(self.feature_names):
+                print(f"{rank:2d}. {self.feature_names[idx]:30s} → {importance[idx]:.4f}")
+    
+    def save_model(self, path='motorcycle_traction'):
+        """Save trained models"""
+        try:
+            joblib.dump(self.slip_model, f'{path}_slip.pkl')
+            joblib.dump(self.abs_model, f'{path}_abs.pkl')
+            joblib.dump(self.scaler, f'{path}_scaler.pkl')
+            joblib.dump(self.feature_names, f'{path}_features.pkl')
+            print(f"\n✅ Models saved successfully")
+        except Exception as e:
+            print(f"❌ Error saving models: {e}")
+    
+    def load_model(self, path='motorcycle_traction'):
+        """Load pre-trained models"""
+        try:
+            self.slip_model = joblib.load(f'{path}_slip.pkl')
+            self.abs_model = joblib.load(f'{path}_abs.pkl')
+            self.scaler = joblib.load(f'{path}_scaler.pkl')
+            self.feature_names = joblib.load(f'{path}_features.pkl')
+            print("✅ Models loaded successfully")
+            return self
+        except FileNotFoundError:
+            print(f"❌ Model files not found at {path}*.pkl")
+            return None
+
+# ============================================================================
+# PART 4: SLIP PREDICTION ENGINE (FIXED)
+# ============================================================================
+
+class MotorcycleSlipPredictor:
+    """Real-time slip detection and prediction"""
+    
+    def __init__(self, model):
+        self.model = model
+        self.feature_engineer = MotorcycleFeatureEngineering()
+        
+    def predict(self, sensor_data):
+        """Predict slip and ABS status from sensor data"""
+        
+        try:
+            # Create DataFrame
+            input_df = pd.DataFrame([sensor_data])
+            
+            # Engineer features
+            input_df = self.feature_engineer.create_features(input_df)
+            
+            if input_df is None:
+                print("❌ Feature engineering failed")
+                return None
+            
+            # Prepare features
+            X = pd.DataFrame(index=[0])
+            for feature in self.model.feature_names:
+                if feature in input_df.columns:
+                    X[feature] = input_df[feature].values[0]
+                else:
+                    X[feature] = 0.0
+            
+            # Fill NaN with 0
+            X = X.fillna(0)
+            
+            # Scale
+            X_scaled = self.model.scaler.transform(X)
+            
+            # Predictions
+            slip_pred = self.model.slip_model.predict(X_scaled)[0]
+            slip_proba = self.model.slip_model.predict_proba(X_scaled)[0]
+            
+            abs_pred = self.model.abs_model.predict(X_scaled)[0]
+            abs_proba = self.model.abs_model.predict_proba(X_scaled)[0]
+            
+            # Analyze conditions
+            analysis = self._analyze_slip_conditions(input_df, sensor_data)
+            
+            return {
+                'slip_detected': slip_pred == 1,
+                'slip_probability': float(slip_proba[1]),
+                'slip_confidence': float(max(slip_proba)),
+                'abs_active': abs_pred == 1,
+                'abs_probability': float(abs_proba[1]),
+                'abs_confidence': float(max(abs_proba)),
+                'risk_level': analysis['risk_level'],
+                'risk_score': analysis['risk_score'],
+                'risk_factors': analysis['factors'],
+                'recommendations': analysis['recommendations'],
+                'bike_mode': self._determine_riding_mode(sensor_data),
+                'safety_margin': analysis['safety_margin'],
+                'timestamp': datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            }
+            
+        except Exception as e:
+            print(f"❌ Prediction error: {e}")
+            import traceback
+            traceback.print_exc()
+            return None
+    
+    def _analyze_slip_conditions(self, df, sensor_data):
+        """Analyze slip risk"""
+        
+        factors = []
+        risk_score = 0
+        
+        # Wheel speed difference
+        front = sensor_data.get('Front_wheel_speed', 0)
+        rear = sensor_data.get('Rear_wheel_speed', 0)
+        wheel_diff = abs(front - rear)
+        
+        if wheel_diff > 15:
+            factors.append({
+                'factor': '⚠️ EXTREME Wheel Speed Difference',
+                'severity': 'CRITICAL',
+                'value': f"{wheel_diff:.1f} km/h"
+            })
+            risk_score += 50
+        elif wheel_diff > 8:
+            factors.append({
+                'factor': '⚠️ High Wheel Speed Difference',
+                'severity': 'High',
+                'value': f"{wheel_diff:.1f} km/h"
+            })
+            risk_score += 35
+        
+        # Lean angle
+        lean = sensor_data.get('Lean_ang_sensor_value', 0)
+        
+        if lean > 55:
+            factors.append({
+                'factor': '🏍️ EXTREME Lean Angle',
+                'severity': 'CRITICAL',
+                'value': f"{lean:.1f}°"
+            })
+            risk_score += 40
+        elif lean > 40:
+            factors.append({
+                'factor': '🏍️ Aggressive Lean Angle',
+                'severity': 'High',
+                'value': f"{lean:.1f}°"
+            })
+            risk_score += 25
+        
+        # Throttle
+        throttle = sensor_data.get('Driv_req_torq', 0)
+        
+        if throttle > 85:
+            factors.append({
+                'factor': '💨 FULL THROTTLE',
+                'severity': 'CRITICAL',
+                'value': f"{throttle:.0f}%"
+            })
+            risk_score += 45
+        elif throttle > 60:
+            factors.append({
+                'factor': '💨 High Throttle Input',
+                'severity': 'High',
+                'value': f"{throttle:.0f}%"
+            })
+            risk_score += 30
+        
+        # Brake + Lean
+        brake = sensor_data.get('Brake_Switch_signal', 0)
+        
+        if brake > 0 and lean > 30:
+            factors.append({
+                'factor': '🛑 CRITICAL: Braking while Cornering',
+                'severity': 'CRITICAL',
+                'value': f"Brake ON + {lean:.0f}° lean"
+            })
+            risk_score += 60
+        
+        # Safety margin
+        max_lean_safe = 60
+        safety_margin = max(0, ((max_lean_safe - lean) / max_lean_safe) * 100)
+        
+        # Determine risk level
+        if risk_score >= 90:
+            risk_level = '🔴 CRITICAL - REDUCE SPEED IMMEDIATELY'
+        elif risk_score >= 70:
+            risk_level = '🟠 HIGH RISK - Exercise Caution'
+        elif risk_score >= 50:
+            risk_level = '🟡 MEDIUM RISK - Monitor Closely'
+        else:
+            risk_level = '🟢 LOW RISK - Safe'
+        
+        # Recommendations
+        recommendations = []
+        if risk_score >= 80:
+            recommendations.append("🚨 EMERGENCY: Release throttle immediately")
+        elif risk_score >= 60:
+            recommendations.append("⚠️ Reduce throttle significantly")
+        
+        if not recommendations:
+            recommendations.append("✅ Riding conditions are good")
+        
+        return {
+            'risk_level': risk_level,
+            'risk_score': risk_score,
+            'factors': factors,
+            'recommendations': recommendations,
+            'safety_margin': f"{safety_margin:.1f}%"
+        }
+    
+    def _determine_riding_mode(self, sensor_data):
+        """Determine riding mode"""
+        
+        throttle = sensor_data.get('Driv_req_torq', 0)
+        lean = sensor_data.get('Lean_ang_sensor_value', 0)
+        speed = sensor_data.get('Veh_speed_0x500', 0)
+        
+        if throttle > 70 or speed > 140:
+            return {'mode': '🏁 SPORT MODE', 'description': 'High performance'}
+        elif throttle > 40 or lean > 30:
+            return {'mode': '🛣️ ROAD MODE', 'description': 'Balanced'}
+        else:
+            return {'mode': '🛴 CRUISE MODE', 'description': 'Relaxed'}
+
+# ============================================================================
+# PART 5: INTERACTIVE PREDICTION
+# ============================================================================
+
+def predict_slip_interactive():
+    """Interactive prediction interface"""
+    
+    print("\n" + "="*80)
+    print("INTERACTIVE SLIP PREDICTION")
+    print("="*80)
+    
+    # Load model
+    print("\n📂 Loading trained ML models...")
+    model = MotorcycleTractionControlModel()
+    model = model.load_model('motorcycle_traction')
+    
+    if model is None:
+        print("\n❌ Models not found. Please train the model first.")
+        return
+    
+    predictor = MotorcycleSlipPredictor(model)
+    
+    while True:
+        print("\n" + "-"*80)
+        print("Enter sensor readings (or 'quit' to exit, 'demo' for demo)")
+        print("-"*80)
+        
+        try:
+            sensor_data = {}
+            
+            # Demo data
+            demo_data = {
+                'Front_wheel_speed': 95.5,
+                'Rear_wheel_speed': 92.3,
+                'Veh_speed_0x500': 94.0,
+                'Driv_req_torq': 75.0,
+                'Brake_Switch_signal': 0,
+                'Actual_engine_torque': 95.0,
+                'Engine_RPM': 9800,
+                'Lean_ang_sensor_value': 42.5,
+                'ACCEL_X': 2.5,
+                'ACCEL_Y': 3.8,
+                'ACCEL_Z': 0.5,
+                'YAW_RATE': 12.5,
+                'ROLL_RATE': 8.3,
+                'PITCH_RATE': 1.2
+            }
+            
+            first_input = input("Front Wheel Speed (km/h) [demo]: ").strip().lower()
+            
+            if first_input == 'quit':
+                print("\n👋 Exiting...")
+                break
+            elif first_input == 'demo':
+                sensor_data = demo_data
+                print("✓ Using demo data")
+            else:
+                sensor_data['Front_wheel_speed'] = float(first_input)
+                
+                # Get other inputs
+                sensor_data['Rear_wheel_speed'] = float(input("Rear Wheel Speed (km/h): "))
+                sensor_data['Veh_speed_0x500'] = float(input("Vehicle Speed (km/h): "))
+                sensor_data['Driv_req_torq'] = float(input("Throttle (0-100%): "))
+                sensor_data['Brake_Switch_signal'] = float(input("Brake (0=off, 1=on): "))
+                sensor_data['Actual_engine_torque'] = float(input("Engine Torque (Nm): "))
+                sensor_data['Engine_RPM'] = float(input("Engine RPM: "))
+                sensor_data['Lean_ang_sensor_value'] = float(input("Lean Angle (0-70°): "))
+                sensor_data['ACCEL_X'] = float(input("Longitudinal Accel (m/s²): "))
+                sensor_data['ACCEL_Y'] = float(input("Lateral Accel (m/s²): "))
+                sensor_data['ACCEL_Z'] = float(input("Vertical Accel (m/s²): "))
+                sensor_data['YAW_RATE'] = float(input("Yaw Rate (deg/s): "))
+                sensor_data['ROLL_RATE'] = float(input("Roll Rate (deg/s): "))
+                sensor_data['PITCH_RATE'] = float(input("Pitch Rate (deg/s): "))
+            
+            # Get prediction
+            print("\n⏳ Analyzing...")
+            result = predictor.predict(sensor_data)
+            
+            if result is None:
+                print("❌ Prediction failed")
+                continue
+            
+            # Display results
+            print("\n" + "="*80)
+            print("PREDICTION RESULTS")
+            print("="*80)
+            
+            print(f"\n🎯 SLIP STATUS:")
+            slip_status = "🔴 SLIP DETECTED" if result['slip_detected'] else "✅ NO SLIP"
+            print(f"   {slip_status}")
+            print(f"   Probability: {result['slip_probability']*100:.1f}%")
+            
+            print(f"\n🛑 ABS STATUS:")
+            abs_status = "🔴 ACTIVE" if result['abs_active'] else "✅ INACTIVE"
+            print(f"   {abs_status}")
+            print(f"   Probability: {result['abs_probability']*100:.1f}%")
+            
+            print(f"\n⚠️  RISK LEVEL: {result['risk_level']}")
+            print(f"   Risk Score: {result['risk_score']}/100")
+            print(f"   Safety Margin: {result['safety_margin']}")
+            
+            print(f"\n🏍️  BIKE MODE: {result['bike_mode']['mode']}")
+            
+            print(f"\n💡 RECOMMENDATIONS:")
+            for rec in result['recommendations']:
+                print(f"   • {rec}")
+            
+            print("\n" + "="*80)
+            
+        except ValueError as e:
+            print(f"❌ Invalid input: {e}")
+        except KeyboardInterrupt:
+            print("\n\n👋 Exiting...")
+            break
+
+# ============================================================================
+# PART 6: MAIN
+# ============================================================================
+
+def main():
+    """Main execution"""
+    
+    print("\n" + "="*80)
+    print("MOTORCYCLE TRACTION CONTROL ML SYSTEM")
+    print("="*80)
+    
+    while True:
+        print("\n1. Train model")
+        print("2. Make predictions")
+        print("3. Exit")
+        
+        choice = input("\nSelect (1-3): ").strip()
+        
+        if choice == '1':
+            csv_path = '/kaggle/input/datasets/dhanushms24/tcsdataa/Qad_1_0002404_20260416_122700.csv'
+            
+            processor = MotorcycleDataProcessor(csv_path)
+            df = processor.load_data_chunks()
+            
+            if df is None:
+                print("❌ Failed to load data")
+                continue
+            
+            df = processor.preprocess(df)
+            
+            if df is None:
+                print("❌ Failed to preprocess data")
+                continue
+            
+            df = MotorcycleFeatureEngineering.create_features(df)
+            
+            if df is None:
+                print("❌ Failed to create features")
+                continue
+            
+            # Prepare data
+            feature_list = [f for f in MotorcycleFeatureEngineering.get_feature_list() 
+                           if f in df.columns]
+            
+            if not feature_list:
+                print("❌ No features available for training")
+                continue
+            
+            X = df[feature_list]
+            y_slip = df['is_slip_occurring']
+            y_abs = df['abs_is_active']
+            
+            print(f"\n✓ Training with {len(feature_list)} features")
+            
+            # Train
+            model = MotorcycleTractionControlModel()
+            model = model.train(X, y_slip, y_abs)
+            
+            if model:
+                model.save_model('motorcycle_traction')
+                print("\n✅ Model saved!")
+            
+        elif choice == '2':
+            predict_slip_interactive()
+            
+        elif choice == '3':
+            print("\n👋 Goodbye!")
+            break
+        else:
+            print("❌ Invalid option")
+
+if __name__ == "__main__":
+    main()
